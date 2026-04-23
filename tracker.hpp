@@ -9,7 +9,6 @@
 #include "image_utils/detect_process.h"
 #include "pylike/logger.h"
 #include "LAP/lap.hpp"
-#include "perception/Detection2D.h"
 
 
 enum struct TrackStatus { Tentative, Confirmed, Coasted, Deleted };
@@ -204,8 +203,7 @@ namespace UCMC {
     struct Obj {
         int id=0;
         int track_idx=0;
-        int age=0;
-        perception::Object2D obj;
+        detect::Object obj;
         Eigen::Matrix<double, 2, 1> y;
         Eigen::Matrix2d R;
     };
@@ -255,11 +253,11 @@ namespace UCMC {
             }
         }
 
-        std::vector<double> uvError(perception::Rect2D box) {
+        std::vector<double> uvError(cv::Rect box) {
             std::vector<double> uv;
             uv.resize(2);
-            uv[0] = MAX(MIN(13., 0.05 * box.w), 2.);
-            uv[1] = MAX(MIN(10., 0.05 * box.h), 2.);
+            uv[0] = MAX(MIN(13., 0.05 * box.width), 2.);
+            uv[1] = MAX(MIN(10., 0.05 * box.height), 2.);
             return uv;
         }
 
@@ -294,10 +292,10 @@ namespace UCMC {
 
         // void xy2uv(double x, double y, double& u, double& v);
 
-        void map_to(perception::Rect2D box, Eigen::Matrix<double, 2, 1>& y, Eigen::Matrix2d& R){
+        void map_to(cv::Rect box, Eigen::Matrix<double, 2, 1>& y, Eigen::Matrix2d& R){
             Eigen::Matrix<double, 2, 1> uv;
-            uv(0, 0) = box.x + 0.5 * box.w;
-            uv(1, 0) = box.y + box.h;
+            uv(0, 0) = box.x + 0.5 * box.width;
+            uv(1, 0) = box.y + box.height;
             std::vector<double> uv_err = uvError(box);
             Eigen::MatrixXd sigma_uv = Eigen::Matrix2d::Identity();
             sigma_uv(0, 0) = uv_err[1] * uv_err[1];
@@ -321,7 +319,6 @@ namespace UCMC {
         double high_score = 0.5;
         double conf_threshold = 0.01;
         double dt = 0.033;
-        int confirm_age=5;    // 连续出现confirm_age帧后才认为跟踪成功
         std::string dataset = "MOT";
         std::vector<double> Ki;
         std::vector<double> Ko;
@@ -349,35 +346,19 @@ namespace UCMC {
             mapper.init(params.Ki, params.Ko);
         }
 
-        std::vector<perception::Object2D> update(std::vector<perception::Object2D> &det_results) {
+        std::vector<Obj> update(std::vector<detect::Object> &det_results) {
             std::vector<Obj> dets;
-            std::vector<perception::Object2D> ret;
-            ret.reserve(det_results.size());
-            dets.reserve(det_results.size());
             int id=0;
-            for (perception::Object2D obj: det_results) {
+            for (detect::Object obj: det_results) {
                 Obj this_obj;
                 this_obj.id = id++;
                 this_obj.obj = obj;
-                mapper.map_to(obj.bbox, this_obj.y, this_obj.R);
+                mapper.map_to(obj.rect, this_obj.y, this_obj.R);
 
                 dets.push_back(this_obj);
             }
             this->update(dets, frame_idx++);
-            for(int i=0;i<dets.size();i++)
-            {
-                if (params.confirm_age <= dets[i].age)
-                {
-                    dets[i].obj.id = dets[i].track_idx;
-                    ret.push_back(dets[i].obj);
-                }
-                else
-                {
-                    std::cout << params.confirm_age << ", " << dets[i].age << std::endl;
-                }
-                
-            }
-            return ret;
+            return dets;
         }
 
         void update(std::vector<Obj> &dets, int frame_id);
@@ -411,10 +392,8 @@ namespace UCMC {
 
     void Tracker::data_association(std::vector<Obj> &dets, int frame_id) {
         std::vector<int> detidx_high, detidx_low;
-        detidx_high.reserve(dets.size());
-        detidx_low.reserve(dets.size());
         for (size_t i = 0; i < dets.size(); ++i) {
-            if (dets[i].obj.confidence >= params.high_score) {
+            if (dets[i].obj.prob >= params.high_score) {
                 detidx_high.push_back(i);
             } else {
                 detidx_low.push_back(i);
@@ -532,11 +511,9 @@ namespace UCMC {
             for (int i : unmatched_b) {
                 int trk_idx = trackidx_remain[i];
                 trackers[trk_idx].status = TrackStatus::Coasted;
-                trackers[trk_idx].death_count++; // 如果需要的话
-                if (trackers[trk_idx].birth_count>0) trackers[trk_idx].birth_count--;
+                // trackers[trk_idx].death_count += 1; // 如果需要的话
                 trackers[trk_idx].detidx = -1;
             }
-
 
             // 更新匹配的轨迹
             for (size_t i=0; i<matched_indices.size(); ++i) {
@@ -548,7 +525,6 @@ namespace UCMC {
                 trackers[trk_idx].detidx = det_idx;
                 trackers[trk_idx].status = TrackStatus::Confirmed;
                 dets[det_idx].track_idx = trackers[trk_idx].id;
-                // dets[det_idx].age = trackers[trk_idx].birth_count;
             }
         }
 
@@ -595,10 +571,8 @@ namespace UCMC {
             trackers[trk_idx].birth_count++;
             trackers[trk_idx].detidx = det_idx;
             dets[det_idx].track_idx = trackers[trk_idx].id;
-            dets[det_idx].age = trackers[trk_idx].birth_count;
-
             if (trackers[trk_idx].birth_count >= 2) {
-                // trackers[trk_idx].birth_count = 0;
+                trackers[trk_idx].birth_count = 0;
                 trackers[trk_idx].status = TrackStatus::Confirmed;
             }
         }
@@ -606,7 +580,6 @@ namespace UCMC {
         for (int i: unmatched_b) {
             int trk_idx = tentative_idx[i];
             trackers[trk_idx].detidx--;
-            trackers[trk_idx].status = TrackStatus::Coasted;
         }
 
         std::vector<int> unmatched_detidx;
@@ -626,8 +599,8 @@ namespace UCMC {
                 this->params.wx,
                 this->params.wy,
                 this->params.vmax,
-                dets[i].obj.bbox.w,
-                dets[i].obj.bbox.h,
+                dets[i].obj.rect.width,
+                dets[i].obj.rect.height,
                 this->params.dt,
                 ++this->tracker_count
             );
@@ -643,23 +616,14 @@ namespace UCMC {
         std::vector<Kalman::Tracker> reserve_trackers;
         for (int trk_idx=0; trk_idx<trackers.size(); trk_idx++) {
             trackers[trk_idx].death_count++;
-            if(trackers[trk_idx].birth_count>0) trackers[trk_idx].birth_count--;
-            if (!(( // trackers[trk_idx].status == TrackStatus::Coasted && 
+            if (!((trackers[trk_idx].status == TrackStatus::Coasted && 
                  trackers[trk_idx].death_count >= this->params.max_age) || 
                 (trackers[trk_idx].status == TrackStatus::Tentative &&
-                 trackers[trk_idx].death_count >= 2))) 
-            {
+                 trackers[trk_idx].death_count >= 2))) {
                 reserve_trackers.push_back(trackers.at(trk_idx));
             }
         }
         trackers = reserve_trackers;
-
-        // debug
-        // for(auto t: trackers)
-        // {
-        //     std::cout << t.id << ":" << t.death_count << ":" << (int)t.status << " ";
-        // }
-        // std::cout << "\n";
     }
 
     void Tracker::update_status(std::vector<Obj> &dets) {
@@ -670,10 +634,9 @@ namespace UCMC {
         for (int i=0;i<trackers.size();i++) {
             int detidx = trackers[i].detidx;
 
-            if (detidx >= 0 && detidx < dets.size()) 
-            {
-                trackers[i].h = dets[detidx].obj.bbox.h;
-                trackers[i].w = dets[detidx].obj.bbox.w;
+            if (detidx >= 0 && detidx < dets.size()) {
+                trackers[i].h = dets[detidx].obj.rect.height;
+                trackers[i].w = dets[detidx].obj.rect.width;
             }
             
             switch (trackers[i].status)
@@ -708,7 +671,7 @@ namespace UCMC {
 namespace Track {
 
     static cv::Mat draw_boxes(cv::Mat image, 
-                       std::vector<perception::Object2D> &objects, 
+                       std::vector<UCMC::Obj> &objects, 
                        std::vector<std::string>& names,
                        int draw_size=20, 
                        bool draw_label=true) {
@@ -721,26 +684,24 @@ namespace Track {
         int x, y, out_point_y, w, h;
         int line_thickness = std::round((double)draw_size / 10.0);
         
-        for(int k=0; k<objects.size(); k++)
-        {
-            if (!objects.at(k).id) continue;
-            color = detect::get_color(objects.at(k).label);
+        for(int k=0; k<objects.size(); k++){
 
-            x = objects.at(k).bbox.x;
-            y = objects.at(k).bbox.y;
-            w = objects.at(k).bbox.w;
-            h = objects.at(k).bbox.h;
+            if (!objects.at(k).track_idx) continue;
+            color = detect::get_color(objects.at(k).obj.label);
 
-            cv::rectangle(
-                d_img,
-                cv::Rect(x, y, w, h),
-                color,
-                line_thickness
-            );
+            x = objects.at(k).obj.rect.x;
+            y = objects.at(k).obj.rect.y;
+            w = objects.at(k).obj.rect.width;
+            h = objects.at(k).obj.rect.height;
+
+            cv::rectangle(d_img,
+                        objects.at(k).obj.rect,
+                        color,
+                        line_thickness);
             
             if (draw_label){
                 txt_color = (cv::mean(color)[0] > 127)?cv::Scalar(0, 0, 0):cv::Scalar(255, 255, 255);
-                std::string label = std::to_string(objects.at(k).id) + " " + names.at(objects.at(k).label) + " " + std::to_string(objects.at(k).confidence).substr(0, 4);
+                std::string label = std::to_string(objects.at(k).track_idx) + " " + names.at(objects.at(k).obj.label) + " " + std::to_string(objects.at(k).obj.prob).substr(0, 4);
                 label_size = cv::getTextSize(label.c_str(), cv::LINE_AA, double(draw_size) / 30.0, (line_thickness>1)?line_thickness-1:1, &baseLine);
                 txt_bk_color = color; // * 0.7;
                 y = (y > d_img.rows)?d_img.rows:y + 1;
